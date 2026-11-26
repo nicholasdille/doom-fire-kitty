@@ -7,20 +7,16 @@ func TestParseProbeResponse(t *testing.T) {
 		name  string
 		resp  string
 		kitty bool
-		sixel bool
 	}{
-		{"neither", "", false, false},
-		{"kitty only", "\x1b_Gi=31;OK\x1b\\", true, false},
-		{"sixel only", "\x1b[?62;4;6;9;15;22c", false, true},
-		{"xterm da1", "\x1b[?41;1;2;4;6;9;15;18;21;22c", false, true},
-		{"both kitty and sixel", "\x1b_Gi=31;OK\x1b\\\x1b[?62;4;6;9;15;22c", true, true},
-		{"kitty error not ok", "\x1b_Gi=31;EB:1\x1b\\", false, false},
+		{"empty", "", false},
+		{"kitty ack", "\x1b_Gi=31;OK\x1b\\", true},
+		{"kitty ack after da1", "\x1b[?62c\x1b_Gi=31;OK\x1b\\", true},
+		{"kitty error not ok", "\x1b_Gi=31;EB:1\x1b\\", false},
+		{"garbage", "\x1b[?62;4c", false},
 	}
 	for _, c := range cases {
-		kitty, sixel := parseProbeResponse(c.resp)
-		if kitty != c.kitty || sixel != c.sixel {
-			t.Errorf("%s: got kitty=%v sixel=%v, want kitty=%v sixel=%v",
-				c.name, kitty, sixel, c.kitty, c.sixel)
+		if got := parseProbeResponse(c.resp); got != c.kitty {
+			t.Errorf("%s: got kitty=%v, want %v", c.name, got, c.kitty)
 		}
 	}
 }
@@ -167,21 +163,13 @@ func abs(x int) int {
 	return x
 }
 
-// TestAutoPrefersKitty pins the precedence: when both protocols are
-// supported, kitty must win.
-func TestAutoPrefersKitty(t *testing.T) {
-	kitty, sixel := parseProbeResponse("\x1b_Gi=31;OK\x1b\\\x1b[?62;4c")
-	if !kitty || !sixel {
-		t.Fatalf("fixture should support both, got kitty=%v sixel=%v", kitty, sixel)
+// TestKittyDetection pins the precedence check: the probe must report kitty
+// support only when the terminal acks the graphics query with OK.
+func TestKittyDetection(t *testing.T) {
+	if !parseProbeResponse("\x1b_Gi=31;OK\x1b\\") {
+		t.Fatal("kitty ack should be detected")
 	}
-	protocol := "sixel"
-	switch {
-	case kitty:
-		protocol = "kitty"
-	case sixel:
-		protocol = "sixel"
-	}
-	if protocol != "kitty" {
-		t.Errorf("auto picked %q, want kitty", protocol)
+	if parseProbeResponse("\x1b_Gi=31;EB:1\x1b\\") {
+		t.Fatal("kitty error reply must not count as support")
 	}
 }

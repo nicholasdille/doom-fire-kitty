@@ -1,6 +1,6 @@
 // Command fire-sixel renders the classic DOOM fire effect (as described in
 // Fabien Sanglard's "How DOOM fire was done", PSX version) inside a terminal
-// using Sixel graphics.
+// using the kitty graphics protocol.
 //
 // Algorithm (from https://fabiensanglard.net/doom_fire_psx/):
 //   - A framebuffer of values in [0, 36] covers the screen.
@@ -21,7 +21,6 @@ import (
 	"math/rand"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -239,65 +238,6 @@ func (f *fireSim) spreadFire(src, wind, maxD int) {
 	f.pixels[dst] = pixel - uint8(decay)
 }
 
-// encodeSixel writes the framebuffer as one Sixel image. The framebuffer is
-// split into bands of 6 rows; for each band, each used palette color gets a
-// color-select (#n) followed by one character per column whose 6 bits are the
-// on/off pixels for the 6 rows (bit 0 = top row), offset by 0x3f.
-func (f *fireSim) encodeSixel(buf *bytes.Buffer, px []uint8) {
-	w, h := f.w, f.h
-	pal := palettes[f.pal.Load()]
-
-	buf.WriteString("\x1bP0;1q") // DCS, aspect 2:1, transparent background
-	// Raster attributes: pixel aspect 1:1, full size.
-	fmt.Fprintf(buf, "\"1;1;%d;%d", w, h)
-
-	// Palette: RGB scaled to the 0-100 range Sixel expects.
-	for i, c := range pal {
-		fmt.Fprintf(buf, "#%d;2;%d;%d;%d", i,
-			int(c[0])*100/255, int(c[1])*100/255, int(c[2])*100/255)
-	}
-
-	band := make([]byte, w)
-	counts := make([]int, paletteSize)
-	bands := (h + 5) / 6
-	for b := 0; b < bands; b++ {
-		top := b * 6
-		rows := h - top
-		if rows > 6 {
-			rows = 6
-		}
-		// Which colors appear in this band?
-		for i := range counts {
-			counts[i] = 0
-		}
-		for y := top; y < top+rows; y++ {
-			row := px[y*w : y*w+w]
-			for x := 0; x < w; x++ {
-				counts[row[x]]++
-			}
-		}
-		for c := 0; c < paletteSize; c++ {
-			if counts[c] == 0 {
-				continue
-			}
-			buf.WriteByte('#')
-			buf.WriteString(strconv.Itoa(c))
-			for x := 0; x < w; x++ {
-				var bits byte
-				for y := 0; y < rows; y++ {
-					if px[(top+y)*w+x] == uint8(c) {
-						bits |= 1 << y // bit 0 = top row of the sixel char
-					}
-				}
-				band[x] = 0x3f + bits
-			}
-			buf.Write(band)
-		}
-		buf.WriteByte('-') // newline between bands
-	}
-	buf.WriteString("\x1b\\") // ST, end of Sixel
-}
-
 // encodeKitty writes the framebuffer as one Kitty graphics protocol image.
 // The frame is transmitted as direct RGBA bytes (f=32), base64-encoded and
 // chunked at 4096 bytes. Every frame gets a fresh image id; the previous
@@ -425,65 +365,47 @@ func restoreTermios() {
 	}
 }
 
-// probeProtocol detects graphics support. It sends a Kitty graphics query
-// (checking for the "OK" acknowledgement) and a primary device attributes
-// request (checking for DA1 feature 4 = sixel) in one raw-mode session.
-// A terminal may support both, so both flags are reported independently.
-func probeProtocol() (kitty, sixel bool) {
+// probeProtocol detects kitty graphics support. It sends a kitty graphics
+// query (1x1 RGB pixel, action=query) and checks for the "OK" acknowledgement
+// in one raw-mode session.
+func probeProtocol() (kitty bool) {
 	fd := os.Stdin.Fd()
 	old, err := enterRaw(fd, 0, 5) // 0.5 s read timeout
 	if err != nil {
-		return false, false
+		return false
 	}
 	defer tcSet(fd, old)
 
 	// Kitty graphics support query: 1x1 RGB pixel, action=query.
-	// Followed by DA1 to detect sixel.
-	os.Stdout.WriteString("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c")
+	os.Stdout.WriteString("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\")
 	buf := make([]byte, 256)
 	n, _ := os.Stdin.Read(buf)
-	resp := string(buf[:n])
-
-	return parseProbeResponse(resp)
+	return parseProbeResponse(string(buf[:n]))
 }
 
-// parseProbeResponse parses terminal replies to the kitty graphics query and
-// DA1 request. Kitty acks with "\x1b_Gi=31;OK\x1b\\" (or an error). DA1
-// responses look like "\x1b[?62;4;6;9;15;22c" — feature 4 = sixel.
-func parseProbeResponse(resp string) (kitty, sixel bool) {
+// parseProbeResponse parses the terminal's reply to the kitty graphics query.
+// Kitty acks with "\x1b_Gi=31;OK\x1b\\" (or an error reply).
+func parseProbeResponse(resp string) (kitty bool) {
 	if i := strings.Index(resp, "\x1b_G"); i >= 0 {
 		if j := strings.Index(resp[i:], ";OK"); j > 0 {
 			kitty = true
 		}
 	}
-	for _, field := range strings.Split(strings.TrimPrefix(resp, "\x1b[?"), ";") {
-		if strings.TrimRight(field, "c\r\n") == "4" {
-			sixel = true
-			break
-		}
-	}
-	return kitty, sixel
+	return kitty
 }
 
-// printProtocolCheck probes the terminal and reports supported graphics
-// protocols. Returns the chosen protocol name ("kitty" or "sixel"), or "" if
-// none is supported.
+// printProtocolCheck probes the terminal and reports kitty graphics support.
+// Returns "kitty" if supported, "" otherwise.
 func printProtocolCheck() string {
-	kitty, sixel := probeProtocol()
+	kitty := probeProtocol()
 	fmt.Printf("terminal graphics support:\n")
 	fmt.Printf("  kitty graphics protocol: %s\n", yesNo(kitty))
-	fmt.Printf("  sixel:                   %s\n", yesNo(sixel))
-	switch {
-	case kitty:
+	if kitty {
 		fmt.Println("would use: kitty")
 		return "kitty"
-	case sixel:
-		fmt.Println("would use: sixel")
-		return "sixel"
-	default:
-		fmt.Println("would use: none (no supported protocol detected)")
-		return ""
 	}
+	fmt.Println("would use: none (kitty graphics protocol not detected)")
+	return ""
 }
 
 func yesNo(b bool) string {
@@ -539,50 +461,21 @@ func pickFireSize(scale int) (w, h int) {
 	return w, h
 }
 
-// upscale stretches src (sw x sh) by an integer factor with nearest-neighbor
-// sampling, reusing dst. Used only by the sixel path: sixel has no draw-time
-// scaling, so each fire pixel must be emitted as a zoom×zoom pixel block.
-func upscale(dst, src []uint8, sw, sh, f int) []uint8 {
-	if f <= 1 {
-		return src
-	}
-	dw := sw * f
-	need := dw * sh * f
-	if len(dst) < need {
-		dst = make([]uint8, need)
-	}
-	for y := 0; y < sh; y++ {
-		srcRow := src[y*sw : (y+1)*sw]
-		dstRow := dst[y*f*dw : (y*f+1)*dw]
-		for x := 0; x < sw; x++ {
-			v := srcRow[x]
-			for dx := 0; dx < f; dx++ {
-				dstRow[x*f+dx] = v
-			}
-		}
-		for k := 1; k < f; k++ { // replicate the row down
-			copy(dst[(y*f+k)*dw:(y*f+k+1)*dw], dstRow)
-		}
-	}
-	return dst[:need]
-}
-
 func main() {
 	var (
-		width    = flag.Int("width", 0, "screen width of the fire area in pixels (0 = auto)")
-		height   = flag.Int("height", 0, "screen height of the fire area in pixels (0 = auto)")
-		scale    = flag.Int("scale", 1, "screen pixels per fire pixel: fire auto-resolution shrinks as scale grows so the fire keeps filling the window (sixel zoom is block-replicated, kitty scales via cells)")
-		fps      = flag.Int("fps", 30, "frames per second")
-		protocol = flag.String("protocol", "auto", "graphics protocol: auto, sixel, kitty")
-		check    = flag.Bool("check", false, "report supported graphics protocols and exit")
-		showErr  = flag.Bool("show-errors", false, "kitty: let the terminal report graphics errors (q=1) and print them on exit")
-		test     = flag.Bool("test", false, "kitty: display a 2x2 red test image and exit (bypasses the fire renderer)")
+		width   = flag.Int("width", 0, "screen width of the fire area in pixels (0 = auto)")
+		height  = flag.Int("height", 0, "screen height of the fire area in pixels (0 = auto)")
+		scale   = flag.Int("scale", 1, "screen pixels per fire pixel: fire auto-resolution shrinks as scale grows so the fire keeps filling the window (kitty scales the image via placement cells)")
+		fps     = flag.Int("fps", 30, "frames per second")
+		check   = flag.Bool("check", false, "report kitty graphics support and exit")
+		showErr = flag.Bool("show-errors", false, "let the terminal report kitty graphics errors (q=1) and print them on exit")
+		test    = flag.Bool("test", false, "display a 2x2 red test image and exit (bypasses the fire renderer)")
 	)
 	flag.Parse()
 
 	if *check {
-		if p := printProtocolCheck(); p == "" {
-			os.Exit(1) // exit code 1: no supported protocol
+		if printProtocolCheck() == "" {
+			os.Exit(1) // exit code 1: not supported
 		}
 		return
 	}
@@ -592,24 +485,8 @@ func main() {
 		return
 	}
 
-	switch *protocol {
-	case "auto":
-		kitty, sixel := probeProtocol()
-		switch {
-		case kitty:
-			*protocol = "kitty"
-		case sixel:
-			*protocol = "sixel"
-		default:
-			fmt.Fprintln(os.Stderr, "warning: terminal reported neither kitty graphics nor sixel support; trying sixel anyway. Use -protocol to override.")
-			*protocol = "sixel"
-		}
-		fmt.Fprintf(os.Stderr, "using %s graphics protocol\n", *protocol)
-	case "sixel", "kitty":
-		// explicit choice
-	default:
-		fmt.Fprintf(os.Stderr, "unknown -protocol %q (want auto, sixel or kitty)\n", *protocol)
-		os.Exit(2)
+	if !probeProtocol() {
+		fmt.Fprintln(os.Stderr, "warning: terminal did not acknowledge kitty graphics support; trying anyway (tmux? image-storage-limit=0?)")
 	}
 
 	// -width/-height are SCREEN dimensions of the fire area (0 = auto-fill
@@ -635,11 +512,9 @@ func main() {
 	if h < 1 {
 		h = 1
 	}
-	// Display: the fire occupies sw×sh screen pixels.
-	//   kitty: transmit the image at the fire's own w×h and let the terminal
-	//     scale it into cells spanning sw×sh screen pixels.
-	//   sixel: no draw-time scaling exists, so the encoder replicates each
-	//     fire pixel into a zoom×zoom block (see upscale).
+	// Display: the fire occupies sw×sh screen pixels. The image is
+	// transmitted at the fire's own w×h and the terminal scales it into
+	// cells spanning sw×sh screen pixels (kitty c/r placement).
 	_, _, cellW, cellH, _ := terminalSize()
 	if cellW <= 0 || cellH <= 0 {
 		cellW, cellH = 10, 20 // assumption used only for kitty c/r placement
@@ -657,7 +532,7 @@ func main() {
 	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sigs
-		shutdown(*protocol, *showErr)
+		shutdown(*showErr)
 		os.Exit(0)
 	}()
 
@@ -701,7 +576,7 @@ func main() {
 				case c == 'r' || c == 'R': // original fire palette
 					sim.pal.Store(0)
 				case c == 3 || c == 'q' || c == 'Q': // Ctrl-C, q
-					shutdown(*protocol, *showErr)
+					shutdown(*showErr)
 					os.Exit(0)
 				case c == 0x1b && i+2 < n && (b[i+1] == '[' || b[i+1] == 'O'):
 					now := time.Now()
@@ -770,17 +645,12 @@ func main() {
 	}()
 
 	frameID := 0
-	var scaled []uint8 // sixel-only: zoomed frame buffer (reused)
 	delay := time.Second / time.Duration(*fps)
 	for {
 		sim.doFire()
 		px := sim.pixels
-		if *protocol != "kitty" && zoom > 1 {
-			scaled = upscale(scaled, px, w, h, zoom)
-			px = scaled
-		}
-		// Kitty placement cells: only needed when zooming; at zoom 1 the
-		// image draws natively 1:1.
+		// Placement cells: only needed when zooming; at zoom 1 the image
+		// draws natively 1:1.
 		kc, kr := 0, 0
 		if zoom > 1 {
 			kc, kr = cellCols, cellRows
@@ -791,11 +661,7 @@ func main() {
 		frame.WriteString("\x1b[1;1H") // home cursor: redraw in place
 		prev := frameID
 		frameID++
-		if *protocol == "kitty" {
-			sim.encodeKitty(frame, px, kc, kr, frameID, prev, q)
-		} else {
-			sim.encodeSixel(frame, px)
-		}
+		sim.encodeKitty(frame, px, kc, kr, frameID, prev, q)
 		// Status line on top of the (transparent) cold top rows.
 		fmt.Fprintf(frame, "\x1b[1;1H\x1b[90m wind %+.1f  heat %d/10  %s \x1b[0m",
 			float64(sim.windv.Load())/100, sim.level.Load(),
@@ -856,19 +722,16 @@ func runKittyTestImage() {
 // shutdown restores the terminal, reports any queued graphics error responses
 // when -show-errors is on, and for kitty deletes every transmitted image so
 // nothing lingers in the scrollback or image storage.
-func shutdown(protocol string, reportErrors bool) {
+func shutdown(reportErrors bool) {
 	restoreTermios()
-	if reportErrors && protocol == "kitty" {
+	if reportErrors {
 		for _, msg := range drainGraphicsErrors() {
 			fmt.Fprintf(os.Stderr, "kitty graphics error: %s\n", msg)
 		}
 	}
-	var b strings.Builder
-	if protocol == "kitty" {
-		b.WriteString("\x1b_Ga=d,d=A,q=2\x1b\\")
-	}
-	b.WriteString("\x1b[?25h\x1b[?1049l") // show cursor, leave alt screen
-	os.Stdout.WriteString(b.String())
+	// Delete all transmitted images, then show cursor + leave alt screen.
+	// Terminals without kitty graphics ignore the APC harmlessly.
+	os.Stdout.WriteString("\x1b_Ga=d,d=A,q=2\x1b\\\x1b[?25h\x1b[?1049l")
 }
 
 // drainGraphicsErrors reads pending kitty graphics error responses from stdin
