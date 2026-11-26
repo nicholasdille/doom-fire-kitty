@@ -123,11 +123,18 @@ func TestPalettes(t *testing.T) {
 				break
 			}
 		}
-		// Hottest (index 36) must be near white.
-		for c := 0; c < 3; c++ {
-			if pal[fireMaxColor][c] < 200 {
-				t.Errorf("palette %d: hottest entry not near white: %v", pi, pal[fireMaxColor])
-				break
+		// Hottest (index 36) must be near white — except the smoke palette,
+		// which deliberately tops out at warm white to keep yellow dominant.
+		if pi == 3 {
+			if pal[fireMaxColor][0] < 240 || pal[fireMaxColor][1] < 220 {
+				t.Errorf("palette %d: hottest entry not warm white: %v", pi, pal[fireMaxColor])
+			}
+		} else {
+			for c := 0; c < 3; c++ {
+				if pal[fireMaxColor][c] < 200 {
+					t.Errorf("palette %d: hottest entry not near white: %v", pi, pal[fireMaxColor])
+					break
+				}
 			}
 		}
 	}
@@ -141,6 +148,23 @@ func TestPalettes(t *testing.T) {
 	if midg[1] <= midg[0] {
 		t.Errorf("green palette mid entry not green-dominant: %v", midg)
 	}
+	// Smoke palette: red phase (index ~20) is red-dominant; the grey phase
+	// (index ~3) is neutral with all channels close together.
+	mids := smokePalette[20]
+	if mids[0] <= mids[1] || mids[0] <= mids[2] {
+		t.Errorf("smoke palette red phase not red-dominant: %v", mids)
+	}
+	grey := smokePalette[1]
+	if abs(int(grey[0])-int(grey[1])) > 12 || abs(int(grey[1])-int(grey[2])) > 12 {
+		t.Errorf("smoke palette grey phase not neutral: %v", grey)
+	}
+}
+
+func abs(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
 }
 
 // TestAutoPrefersKitty pins the precedence: when both protocols are

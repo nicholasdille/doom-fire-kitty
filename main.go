@@ -72,6 +72,18 @@ var greenPalette = buildGradient([]gradientStop{
 	{1.00, [3]uint8{0, 0, 0}},       // black
 })
 
+// smokePalette goes white -> yellow -> orange -> red -> grey -> black,
+// mimicking a smoldering fire dying into ash.
+var smokePalette = buildGradient([]gradientStop{
+	{0.00, [3]uint8{255, 245, 180}}, // warm white tip (little pure white)
+	{0.10, [3]uint8{255, 228, 90}},  // yellow rises fast
+	{0.25, [3]uint8{255, 210, 60}},  // golden yellow (wider band)
+	{0.45, [3]uint8{255, 140, 30}},  // orange
+	{0.68, [3]uint8{210, 50, 20}},   // red
+	{0.95, [3]uint8{120, 120, 120}}, // grey (ash) — very narrow band
+	{1.00, [3]uint8{0, 0, 0}},       // black
+})
+
 type gradientStop struct {
 	t float64 // position in [0, 1], 0 = hottest
 	c [3]uint8
@@ -105,10 +117,11 @@ func buildGradient(stops []gradientStop) [paletteSize][3]uint8 {
 	return out
 }
 
-// palettes is indexed by the palette selector (0 = fire, 1 = blue, 2 = green).
-var palettes = [3][paletteSize][3]uint8{firePalette, bluePalette, greenPalette}
+// palettes is indexed by the palette selector (0 = fire, 1 = blue, 2 = green,
+// 3 = smoke).
+var palettes = [4][paletteSize][3]uint8{firePalette, bluePalette, greenPalette, smokePalette}
 
-var paletteNames = [3]string{"fire", "blue", "green"}
+var paletteNames = [4]string{"fire", "blue", "green", "smoke"}
 
 type fireSim struct {
 	w, h   int
@@ -121,7 +134,7 @@ type fireSim struct {
 	level atomic.Int64
 	// lit is false once Home has cut the fuel line.
 	lit atomic.Bool
-	// pal selects the color palette: 0 = fire, 1 = blue, 2 = green.
+	// pal selects the color palette: 0 = fire, 1 = blue, 2 = green, 3 = smoke.
 	pal atomic.Int64
 }
 
@@ -659,7 +672,7 @@ func main() {
 	if t, err := enterRaw(os.Stdin.Fd(), 1, 0); err == nil {
 		savedTermios = t
 	}
-	fmt.Fprintln(os.Stderr, "controls: ← → wind   ↑ ↓ heat (relights)   Home max fire / End burn out   b/g/r palette   q / Ctrl-C quit")
+	fmt.Fprintln(os.Stderr, "controls: ← → wind   ↑ ↓ heat (relights)   Home max fire / End burn out   b/g/s/r palette   q / Ctrl-C quit")
 
 	// Key reader: translates escape sequences into wind/heat changes.
 	go func() {
@@ -683,6 +696,8 @@ func main() {
 					sim.pal.Store(1)
 				case c == 'g' || c == 'G': // green palette
 					sim.pal.Store(2)
+				case c == 's' || c == 'S': // smoke palette (white->yellow->orange->red->grey->black)
+					sim.pal.Store(3)
 				case c == 'r' || c == 'R': // original fire palette
 					sim.pal.Store(0)
 				case c == 3 || c == 'q' || c == 'Q': // Ctrl-C, q

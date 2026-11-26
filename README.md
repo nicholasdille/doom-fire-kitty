@@ -49,14 +49,27 @@ resolution for pixel size (see Flags below).
 
 | Key        | Action                                          |
 |------------|-------------------------------------------------|
-| `←` / `→`  | wind left / right (rate-limited key repeat)     |
+| `←` / `→`  | wind left / right — nudges 0.25 px of drift per press, so it reacts gently (rate-limited key repeat) |
 | `↑` / `↓`  | more / less heat (relights a burnt-out fire)    |
 | `Home`     | max fire (relights the source if burnt out)     |
 | `End`      | cut the fuel — the fire burns out gradually     |
-| `b` / `g` / `r` | blue / green / original fire palette       |
+| `b` / `g` / `s` / `r` | blue / green / smoke / original fire palette |
 | `q`, `Ctrl-C` | quit                                        |
 
-A status line at the top shows current wind, heat and palette.
+A status line at the top shows current wind (one decimal), heat and palette.
+
+## Palettes
+
+| Key | Name | Gradient (hot → cold) |
+|---|---|---|
+| `r` | fire | white → yellow → orange → red → black (the original PSX DOOM palette) |
+| `b` | blue | white → pale blue → bright blue → deep blue → black |
+| `g` | green | white → pale green → bright green → deep green → black |
+| `s` | smoke | warm white → golden yellow → orange → red → single ash step → black |
+
+The blue, green and smoke palettes are interpolated through hand-picked
+gradient stops; the fire palette is the verbatim 37-color table from the
+PSX DOOM reverse engineering. Switching is atomic and instant, even mid-frame.
 
 ## Flags
 
@@ -129,7 +142,7 @@ design, so it always takes the kitty path.
   simulates a 100×40 fire drawn at 300×120 screen pixels).
 - Rendering happens in the alternate screen buffer with a hidden cursor; the
   terminal is restored (including image cleanup: `a=d,d=A`) on quit.
-- The palette switch (`b`/`g`/`r`) is atomic and takes effect mid-flight —
+- The palette switch (`b`/`g`/`s`/`r`) is atomic and takes effect mid-flight —
   no locks, no restart.
 
 ## Tests
@@ -139,8 +152,8 @@ go test ./...
 ```
 
 Covers the probe response parsing, kitty preference when both protocols
-exist, wind clamping, decay underflow, gradual burnout on `End`, and both
-palettes' structure.
+exist, wind clamping and underflow, gradual burnout on `End`, and all four
+palettes' structure (hot/cold endpoints, channel dominance per phase).
 
 ## References
 
