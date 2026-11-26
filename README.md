@@ -42,8 +42,8 @@ go build -o fire-sixel .
 ./fire-sixel
 ```
 
-The fire auto-sizes to your terminal window (`-scale` controls the
-pixels-per-fire-pixel density). Quit with `q` or `Ctrl-C`.
+The fire auto-sizes to fill your terminal window; `-scale` trades fire
+resolution for pixel size (see Flags below).
 
 ## Keybindings
 
@@ -62,9 +62,11 @@ A status line at the top shows current wind, heat and palette.
 
 ```
 -fps int          frames per second (default 30)
--width int        fire width in pixels (0 = auto)
--height int       fire height in pixels (0 = auto)
--scale int        screen pixels per fire pixel, used for auto sizing (default 3)
+-width int        screen width of the fire area in pixels (0 = auto)
+-height int       screen height of the fire area in pixels (0 = auto)
+-scale int        screen pixels per fire pixel: fire auto-resolution shrinks as
+                  scale grows so the fire keeps filling the window (sixel zoom
+                  is block-replicated, kitty scales via cells)
 -protocol string  graphics protocol: auto, sixel, kitty (default auto)
 -check            report supported graphics protocols and exit
 -test             kitty: display a 2x2 red test image and exit
@@ -76,7 +78,8 @@ A status line at the top shows current wind, heat and palette.
 Examples:
 
 ```
-./fire-sixel -fps 60 -scale 2     # big and fast
+./fire-sixel -fps 60              # native resolution, fast
+./fire-sixel -width 300 -height 120 -scale 3   # 300x120 screen area, 100x40 fire, 3px blocks
 ./fire-sixel -protocol sixel      # force sixel even if kitty is available
 ./fire-sixel -width 320 -height 120
 ```
@@ -116,6 +119,14 @@ design, so it always takes the kitty path.
   Each frame gets a fresh image ID and the previous one is deleted after the
   new frame is placed, which avoids relying on the image-ID replacement
   behavior that ghostty only fixed in 1.4.
+- `-scale N` sets how many **screen pixels** one fire pixel occupies: the
+  fire's resolution is its screen size ÷ N, so it gets coarser as N grows
+  while occupying the same screen area. The image is never sent larger than
+  the fire itself: kitty scales at draw time via `c=`/`r=` placement cells;
+  sixel (which has no draw-time scaling) emits each fire pixel as an N×N
+  block. `-width`/`-height` are **screen dimensions** of the fire area —
+  the fire resolution is those ÷ N (e.g. `-width 300 -height 120 -scale 3`
+  simulates a 100×40 fire drawn at 300×120 screen pixels).
 - Rendering happens in the alternate screen buffer with a hidden cursor; the
   terminal is restored (including image cleanup: `a=d,d=A`) on quit.
 - The palette switch (`b`/`g`/`r`) is atomic and takes effect mid-flight —

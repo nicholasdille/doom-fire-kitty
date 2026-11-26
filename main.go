@@ -113,7 +113,9 @@ var paletteNames = [3]string{"fire", "blue", "green"}
 type fireSim struct {
 	w, h   int
 	pixels []uint8
-	// wind shifts the flame drift right (positive) or left (negative).
+	// wind shifts the flame drift right (positive) or left (negative), in
+	// milli-units: 100 = one pixel of drift per row. Key presses nudge it
+	// by 25 (0.25) so the wind reacts slowly.
 	windv atomic.Int64
 	// level is the fire intensity, 0 (dying embers) to 10 (article default).
 	level atomic.Int64
@@ -168,7 +170,7 @@ func (f *fireSim) maxPixel() uint8 {
 }
 
 func (f *fireSim) doFire() {
-	wind := int(f.windv.Load())
+	wind := int(f.windv.Load() / 100)     // milli-units -> pixels of drift per row
 	maxD := 1 + (9-int(f.level.Load()))/3 // level 10..7 -> 1 (article), lower -> faster cooling
 	if maxD < 1 {
 		maxD = 1
@@ -228,15 +230,16 @@ func (f *fireSim) spreadFire(src, wind, maxD int) {
 // split into bands of 6 rows; for each band, each used palette color gets a
 // color-select (#n) followed by one character per column whose 6 bits are the
 // on/off pixels for the 6 rows (bit 0 = top row), offset by 0x3f.
-func (f *fireSim) encodeSixel(buf *bytes.Buffer) {
-	w, h, px := f.w, f.h, f.pixels
+func (f *fireSim) encodeSixel(buf *bytes.Buffer, px []uint8) {
+	w, h := f.w, f.h
+	pal := palettes[f.pal.Load()]
 
 	buf.WriteString("\x1bP0;1q") // DCS, aspect 2:1, transparent background
 	// Raster attributes: pixel aspect 1:1, full size.
 	fmt.Fprintf(buf, "\"1;1;%d;%d", w, h)
 
 	// Palette: RGB scaled to the 0-100 range Sixel expects.
-	for i, c := range palettes[f.pal.Load()] {
+	for i, c := range pal {
 		fmt.Fprintf(buf, "#%d;2;%d;%d;%d", i,
 			int(c[0])*100/255, int(c[1])*100/255, int(c[2])*100/255)
 	}
@@ -287,10 +290,12 @@ func (f *fireSim) encodeSixel(buf *bytes.Buffer) {
 // chunked at 4096 bytes. Every frame gets a fresh image id; the previous
 // image is deleted after the new one is placed (pre-1.4 Ghostty does not
 // replace data when an existing id is retransmitted). Placement is at the
-// current cursor position (a=T). q is the quiet level: 1 reports only errors,
-// 2 suppresses all responses.
-func (f *fireSim) encodeKitty(buf *bytes.Buffer, id, prev, q int) {
-	w, h, px := f.w, f.h, f.pixels
+// current cursor position (a=T). cw/ch (when > 0) are placement cell counts
+// (kitty c/r): the terminal scales the image to fit that many cells — that is
+// how -scale zooms without touching the image dimensions. q is the quiet
+// level: 1 reports only errors, 2 suppresses all responses.
+func (f *fireSim) encodeKitty(buf *bytes.Buffer, px []uint8, cw, ch, id, prev, q int) {
+	w, h := f.w, f.h
 	pal := palettes[f.pal.Load()]
 	raw := make([]byte, w*h*4)
 	i := 0
@@ -306,12 +311,17 @@ func (f *fireSim) encodeKitty(buf *bytes.Buffer, id, prev, q int) {
 	}
 	b64 := base64.StdEncoding.EncodeToString(raw)
 
+	geo := fmt.Sprintf("s=%d,v=%d", w, h)
+	if cw > 0 && ch > 0 {
+		geo += fmt.Sprintf(",c=%d,r=%d", cw, ch)
+	}
+
 	const chunk = 4096
 	if len(b64) <= chunk {
 		// Fits in a single APC: no m key at all.
-		fmt.Fprintf(buf, "\x1b_Ga=T,f=32,i=%d,q=%d,s=%d,v=%d;%s\x1b\\", id, q, w, h, b64)
+		fmt.Fprintf(buf, "\x1b_Ga=T,f=32,i=%d,q=%d,%s;%s\x1b\\", id, q, geo, b64)
 	} else {
-		fmt.Fprintf(buf, "\x1b_Ga=T,f=32,i=%d,q=%d,s=%d,v=%d,m=1;", id, q, w, h)
+		fmt.Fprintf(buf, "\x1b_Ga=T,f=32,i=%d,q=%d,%s,m=1;", id, q, geo)
 		for len(b64) > chunk {
 			buf.WriteString(b64[:chunk])
 			b64 = b64[chunk:]
@@ -483,16 +493,24 @@ func tcSet(fd uintptr, t *termios) error {
 }
 
 func pickFireSize(scale int) (w, h int) {
-	cols, rows, cellW, cellH, err := terminalSize()
-	if err != nil || cellW <= 0 || cellH <= 0 || cols <= 0 || rows <= 0 {
-		// Cell pixel size unknown: fall back to a sane default that fits most
-		// sixel-capable terminals.
-		return 300, 120
+	if scale < 1 {
+		scale = 1
 	}
-	// Terminal size in pixels divided by the scale: one fire pixel per
-	// `scale` screen pixels, filling the window.
-	w = cols * cellW / scale
-	h = rows * cellH / scale
+	cols, rows, cellW, cellH, err := terminalSize()
+	if err != nil || cols <= 0 || rows <= 0 {
+		// Not a tty: modest default, still honoring the scale.
+		w, h = 900/scale, 360/scale
+	} else {
+		if cellW <= 0 || cellH <= 0 {
+			// Terminal reports cell counts but not pixel sizes: assume a
+			// common 10x20 px cell.
+			cellW, cellH = 10, 20
+		}
+		// One fire pixel = `scale` screen pixels, filling the window: the
+		// fire's resolution therefore decreases as the scale grows.
+		w = cols * cellW / scale
+		h = rows * cellH / scale
+	}
 	if w > fireWidthMax {
 		w = fireWidthMax
 	}
@@ -508,11 +526,39 @@ func pickFireSize(scale int) (w, h int) {
 	return w, h
 }
 
+// upscale stretches src (sw x sh) by an integer factor with nearest-neighbor
+// sampling, reusing dst. Used only by the sixel path: sixel has no draw-time
+// scaling, so each fire pixel must be emitted as a zoom×zoom pixel block.
+func upscale(dst, src []uint8, sw, sh, f int) []uint8 {
+	if f <= 1 {
+		return src
+	}
+	dw := sw * f
+	need := dw * sh * f
+	if len(dst) < need {
+		dst = make([]uint8, need)
+	}
+	for y := 0; y < sh; y++ {
+		srcRow := src[y*sw : (y+1)*sw]
+		dstRow := dst[y*f*dw : (y*f+1)*dw]
+		for x := 0; x < sw; x++ {
+			v := srcRow[x]
+			for dx := 0; dx < f; dx++ {
+				dstRow[x*f+dx] = v
+			}
+		}
+		for k := 1; k < f; k++ { // replicate the row down
+			copy(dst[(y*f+k)*dw:(y*f+k+1)*dw], dstRow)
+		}
+	}
+	return dst[:need]
+}
+
 func main() {
 	var (
-		width    = flag.Int("width", 0, "fire width in pixels (0 = auto)")
-		height   = flag.Int("height", 0, "fire height in pixels (0 = auto)")
-		scale    = flag.Int("scale", 3, "screen pixels per fire pixel (auto sizing)")
+		width    = flag.Int("width", 0, "screen width of the fire area in pixels (0 = auto)")
+		height   = flag.Int("height", 0, "screen height of the fire area in pixels (0 = auto)")
+		scale    = flag.Int("scale", 1, "screen pixels per fire pixel: fire auto-resolution shrinks as scale grows so the fire keeps filling the window (sixel zoom is block-replicated, kitty scales via cells)")
 		fps      = flag.Int("fps", 30, "frames per second")
 		protocol = flag.String("protocol", "auto", "graphics protocol: auto, sixel, kitty")
 		check    = flag.Bool("check", false, "report supported graphics protocols and exit")
@@ -553,16 +599,40 @@ func main() {
 		os.Exit(2)
 	}
 
-	w, h := *width, *height
-	if w <= 0 || h <= 0 {
-		aw, ah := pickFireSize(*scale)
-		if w <= 0 {
-			w = aw
-		}
-		if h <= 0 {
-			h = ah
-		}
+	// -width/-height are SCREEN dimensions of the fire area (0 = auto-fill
+	// the terminal). Fire resolution = screen size / scale: one fire pixel
+	// occupies `zoom` screen pixels. pickFireSize returns the auto FIRE
+	// resolution (terminal / scale), so its screen size is fire * zoom.
+	zoom := *scale
+	if zoom < 1 {
+		zoom = 1
 	}
+	aw, ah := pickFireSize(*scale)
+	sw, sh := *width, *height
+	if sw <= 0 {
+		sw = aw * zoom
+	}
+	if sh <= 0 {
+		sh = ah * zoom
+	}
+	w, h := sw/zoom, sh/zoom // fire resolution in fire pixels
+	if w < 1 {
+		w = 1
+	}
+	if h < 1 {
+		h = 1
+	}
+	// Display: the fire occupies sw×sh screen pixels.
+	//   kitty: transmit the image at the fire's own w×h and let the terminal
+	//     scale it into cells spanning sw×sh screen pixels.
+	//   sixel: no draw-time scaling exists, so the encoder replicates each
+	//     fire pixel into a zoom×zoom block (see upscale).
+	_, _, cellW, cellH, _ := terminalSize()
+	if cellW <= 0 || cellH <= 0 {
+		cellW, cellH = 10, 20 // assumption used only for kitty c/r placement
+	}
+	cellCols := (sw + cellW - 1) / cellW
+	cellRows := (sh + cellH - 1) / cellH
 
 	out := bufio.NewWriterSize(os.Stdout, 1<<20)
 	sim := newFire(w, h)
@@ -594,7 +664,8 @@ func main() {
 	// Key reader: translates escape sequences into wind/heat changes.
 	go func() {
 		const (
-			windMax    = 8 // one unit = one pixel of drift per row: already strong
+			windMax    = 800 // milli-units: ±8 pixels of drift per row
+			windStep   = 25  // 0.25 per press: wind reacts slowly
 			levelMax   = 10
 			heatRepeat = 100 * time.Millisecond // ↑/↓ repeat rate while held
 			windRepeat = 250 * time.Millisecond // ←/→ repeat rate while held (slower: wind is touchy)
@@ -630,18 +701,18 @@ func main() {
 						}
 					}
 					switch b[i+2] {
-					case 'C': // right: wind right
+					case 'C': // right: wind right, gently
 						if now.Sub(lastWind) >= windRepeat {
 							lastWind = now
 							if w := sim.windv.Load(); w < windMax {
-								sim.windv.Store(w + 1)
+								sim.windv.Store(w + windStep)
 							}
 						}
-					case 'D': // left: wind left
+					case 'D': // left: wind left, gently
 						if now.Sub(lastWind) >= windRepeat {
 							lastWind = now
 							if w := sim.windv.Load(); w > -windMax {
-								sim.windv.Store(w - 1)
+								sim.windv.Store(w - windStep)
 							}
 						}
 					case 'A': // up: more heat (relights the fire if extinguished)
@@ -684,9 +755,21 @@ func main() {
 	}()
 
 	frameID := 0
+	var scaled []uint8 // sixel-only: zoomed frame buffer (reused)
 	delay := time.Second / time.Duration(*fps)
 	for {
 		sim.doFire()
+		px := sim.pixels
+		if *protocol != "kitty" && zoom > 1 {
+			scaled = upscale(scaled, px, w, h, zoom)
+			px = scaled
+		}
+		// Kitty placement cells: only needed when zooming; at zoom 1 the
+		// image draws natively 1:1.
+		kc, kr := 0, 0
+		if zoom > 1 {
+			kc, kr = cellCols, cellRows
+		}
 
 		frame.Reset()
 		frame.WriteByte('\r')          // guard against wrap artifacts
@@ -694,13 +777,13 @@ func main() {
 		prev := frameID
 		frameID++
 		if *protocol == "kitty" {
-			sim.encodeKitty(frame, frameID, prev, q)
+			sim.encodeKitty(frame, px, kc, kr, frameID, prev, q)
 		} else {
-			sim.encodeSixel(frame)
+			sim.encodeSixel(frame, px)
 		}
 		// Status line on top of the (transparent) cold top rows.
-		fmt.Fprintf(frame, "\x1b[1;1H\x1b[90m wind %+d  heat %d/10  %s \x1b[0m",
-			sim.windv.Load(), sim.level.Load(),
+		fmt.Fprintf(frame, "\x1b[1;1H\x1b[90m wind %+.1f  heat %d/10  %s \x1b[0m",
+			float64(sim.windv.Load())/100, sim.level.Load(),
 			paletteNames[sim.pal.Load()])
 
 		out.Write(frame.Bytes())

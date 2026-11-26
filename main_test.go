@@ -78,7 +78,7 @@ func TestDecayNoUnderflow(t *testing.T) {
 // that ignite relights the source.
 func TestExtinguishBurnout(t *testing.T) {
 	f := newFire(40, 30)
-	f.windv.Store(2)
+	f.windv.Store(200) // 2.0 wind
 	for i := 0; i < 10; i++ {
 		f.doFire()
 	}
@@ -143,8 +143,6 @@ func TestPalettes(t *testing.T) {
 	}
 }
 
-// TestAutoPrefersKitty pins the precedence: when both protocols are
-// supported, kitty must win.
 // TestAutoPrefersKitty pins the precedence: when both protocols are
 // supported, kitty must win.
 func TestAutoPrefersKitty(t *testing.T) {
