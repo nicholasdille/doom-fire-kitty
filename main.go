@@ -34,44 +34,15 @@ const (
 	paletteSize   = fireMaxColor + 1
 )
 
-func pickFireSize(scale int) (w, h int) {
-	if scale < 1 {
-		scale = 1
-	}
-	cols, rows, cellW, cellH, err := terminalSize()
-	if err != nil || cols <= 0 || rows <= 0 {
-		// Not a tty: modest default, still honoring the scale.
-		w, h = 900/scale, 360/scale
-	} else {
-		if cellW <= 0 || cellH <= 0 {
-			// Terminal reports cell counts but not pixel sizes: assume a
-			// common 10x20 px cell.
-			cellW, cellH = 10, 20
-		}
-		// One fire pixel = `scale` screen pixels, filling the window: the
-		// fire's resolution therefore decreases as the scale grows.
-		w = cols * cellW / scale
-		h = rows * cellH / scale
-	}
-	if w > fireWidthMax {
-		w = fireWidthMax
-	}
-	if h > fireHeightMax {
-		h = fireHeightMax
-	}
-	if w < 80 {
-		w = 80
-	}
-	if h < 60 {
-		h = 60
-	}
-	return w, h
-}
+// controlsLine is drawn on the terminal's bottom row each frame (kept clear
+// by placing the fire one row short). Kept short so it fits an 80-col
+// terminal without wrapping.
+const controlsLine = " ← → wind   ↑ ↓ heat   Home max / End burn out   b/g/s/r palette   q quit"
 
 func main() {
 	var (
-		width   = flag.Int("width", 0, "screen width of the fire area in pixels (0 = auto)")
-		height  = flag.Int("height", 0, "screen height of the fire area in pixels (0 = auto)")
+		width   = flag.Int("width", 0, "screen width of the fire area in pixels (0 = fill the terminal)")
+		height  = flag.Int("height", 0, "screen height of the fire area in pixels (0 = fill the terminal)")
 		scale   = flag.Int("scale", 1, "screen pixels per fire pixel: fire auto-resolution shrinks as scale grows so the fire keeps filling the window (kitty scales the image via placement cells)")
 		fps     = flag.Int("fps", 30, "frames per second")
 		check   = flag.Bool("check", false, "report kitty graphics support and exit")
@@ -96,21 +67,38 @@ func main() {
 		fmt.Fprintln(os.Stderr, "warning: terminal did not acknowledge kitty graphics support; trying anyway (tmux? image-storage-limit=0?)")
 	}
 
-	// -width/-height are SCREEN dimensions of the fire area (0 = auto-fill
-	// the terminal). Fire resolution = screen size / scale: one fire pixel
-	// occupies `zoom` screen pixels. pickFireSize returns the auto FIRE
-	// resolution (terminal / scale), so its screen size is fire * zoom.
+	// -width/-height are SCREEN dimensions of the fire area; 0 = fill the
+	// terminal window (queried via TIOCGWINSZ), falling back to the 640x400
+	// maximum when the size can't be determined (not a tty / no pixel size
+	// reported). Fire resolution = screen size / scale: one fire pixel
+	// occupies `zoom` screen pixels.
 	zoom := *scale
 	if zoom < 1 {
 		zoom = 1
 	}
-	aw, ah := pickFireSize(*scale)
+	cols, rows, cellW, cellH, err := terminalSize()
+	if err != nil || cols <= 0 || rows <= 0 {
+		cols, rows = 0, 0
+	}
+	if cellW <= 0 || cellH <= 0 {
+		// Terminal reports cell counts but not pixel sizes: assume a common
+		// 10x20 px cell.
+		cellW, cellH = 10, 20
+	}
 	sw, sh := *width, *height
 	if sw <= 0 {
-		sw = aw * zoom
+		if cols > 0 {
+			sw = cols * cellW
+		} else {
+			sw = fireWidthMax * zoom
+		}
 	}
 	if sh <= 0 {
-		sh = ah * zoom
+		if rows > 0 {
+			sh = rows * cellH
+		} else {
+			sh = fireHeightMax * zoom
+		}
 	}
 	w, h := sw/zoom, sh/zoom // fire resolution in fire pixels
 	if w < 1 {
@@ -119,13 +107,15 @@ func main() {
 	if h < 1 {
 		h = 1
 	}
+	if w > fireWidthMax {
+		w = fireWidthMax
+	}
+	if h > fireHeightMax {
+		h = fireHeightMax
+	}
 	// Display: the fire occupies sw×sh screen pixels. The image is
 	// transmitted at the fire's own w×h and the terminal scales it into
 	// cells spanning sw×sh screen pixels (kitty c/r placement).
-	_, _, cellW, cellH, _ := terminalSize()
-	if cellW <= 0 || cellH <= 0 {
-		cellW, cellH = 10, 20 // assumption used only for kitty c/r placement
-	}
 	cellCols := (sw + cellW - 1) / cellW
 	cellRows := (sh + cellH - 1) / cellH
 
@@ -154,7 +144,6 @@ func main() {
 	if t, err := enterRaw(os.Stdin.Fd(), 1, 0); err == nil {
 		savedTermios = t
 	}
-	fmt.Fprintln(os.Stderr, "controls: ← → wind   ↑ ↓ heat (relights)   Home max fire / End burn out   b/g/s/r palette   q / Ctrl-C quit")
 
 	// Key reader: translates escape sequences into wind/heat changes.
 	go func() {
@@ -256,11 +245,14 @@ func main() {
 	for {
 		sim.doFire()
 		px := sim.pixels
-		// Placement cells: only needed when zooming; at zoom 1 the image
-		// draws natively 1:1.
-		kc, kr := 0, 0
-		if zoom > 1 {
-			kc, kr = cellCols, cellRows
+		// Placement cells scale the image to the full sw×sh fire area. Needed
+		// even at zoom 1 whenever the fire resolution is capped at 640x400
+		// but the terminal is larger — without c/r the image draws at its
+		// native pixel size and the fire would not fill the window width.
+		// One terminal row at the bottom is left free for the controls line.
+		kc, kr := cellCols, cellRows
+		if kr > 1 {
+			kr--
 		}
 
 		frame.Reset()
@@ -273,6 +265,11 @@ func main() {
 		fmt.Fprintf(frame, "\x1b[1;1H\x1b[90m wind %+.1f  heat %d/10  %s \x1b[0m",
 			float64(sim.windv.Load())/100, sim.level.Load(),
 			paletteNames[sim.pal.Load()])
+		// Controls line on the terminal's last row, kept clear by the
+		// one-row-shorter image placement above.
+		if rows > 0 {
+			fmt.Fprintf(frame, "\x1b[%d;1H\x1b[90m%s\x1b[0m", rows, controlsLine)
+		}
 
 		out.Write(frame.Bytes())
 		if out.Flush() != nil {
