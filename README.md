@@ -1,11 +1,8 @@
-# fire-sixel
+# doom-fire-kitty
 
 The classic [DOOM PSX fire effect](https://fabiensanglard.net/doom_fire_psx/)
 rendered live in your terminal using the kitty graphics protocol — no external
-dependencies, pure Go standard library. (Named after its original sixel
-implementation; sixel support has been removed.)
-
-![algorithm](https://fabiensanglard.net/doom_fire_psx/propagate.gif)
+dependencies, pure Go standard library.
 
 ## How the algorithm works
 
@@ -38,8 +35,8 @@ Heat rises, cools on the way, and dies — producing the fire.
 ## Build & run
 
 ```
-go build -o fire-sixel .
-./fire-sixel
+go build -o doom-fire-kitty .
+./doom-fire-kitty
 ```
 
 The fire auto-sizes to fill your terminal window; `-scale` trades fire
@@ -90,9 +87,9 @@ PSX DOOM reverse engineering. Switching is atomic and instant, even mid-frame.
 Examples:
 
 ```
-./fire-sixel -fps 60              # native resolution, fast
-./fire-sixel -width 300 -height 120 -scale 3   # 300x120 screen area, 100x40 fire, 3px blocks
-./fire-sixel -width 320 -height 120
+./doom-fire-kitty -fps 60              # native resolution, fast
+./doom-fire-kitty -width 300 -height 120 -scale 3   # 300x120 screen area, 100x40 fire, 3px blocks
+./doom-fire-kitty -width 320 -height 120
 ```
 
 ## Protocol support & auto-detection
@@ -106,8 +103,8 @@ detection is blocked but graphics still work).
 
 | Symptom | Check |
 |---|---|
-| Nothing renders at all | `./fire-sixel -check` — does it report kitty? |
-| Kitty reported but no fire | `./fire-sixel -test` — does a red square appear? |
+| Nothing renders at all | `./doom-fire-kitty -check` — does it report kitty? |
+| Kitty reported but no fire | `./doom-fire-kitty -test` — does a red square appear? |
 | Red square works, fire doesn't | run with `-show-errors` and check stderr after quitting |
 | Using ghostty ≤ 1.3 | upgrade if possible; the renderer works around the old image-ID behavior either way |
 | Inside tmux | the protocol is swallowed; run outside tmux |
